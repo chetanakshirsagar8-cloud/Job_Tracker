@@ -1,6 +1,7 @@
 from flask import Flask, render_template, request, redirect, session, render_template_string
 from werkzeug.security import generate_password_hash, check_password_hash
 import sqlite3
+import psycopg2
 from datetime import datetime
 import imaplib
 import email
@@ -13,6 +14,17 @@ import socket
 
 app = Flask(__name__)
 app.secret_key = os.environ.get('SECRET_KEY', 'chetana_multiuser_secret_key_2026')
+DATABASE_URL = os.environ.get('DATABASE_URL')
+
+def get_db():
+    if DATABASE_URL:
+        return psycopg2.connect(DATABASE_URL)
+    return sqlite3.connect('jobs.db')
+
+def run_query(c, query, params=()):
+    if DATABASE_URL:
+        query = query.replace('?', '%s')
+    c.execute(query, params)
 
 AUTH_HTML = '''
 <!DOCTYPE html>
@@ -57,30 +69,38 @@ AUTH_HTML = '''
 '''
 
 def init_db():
-    conn = sqlite3.connect('jobs.db')
+    conn = get_db()
     c = conn.cursor()
-    c.execute('''CREATE TABLE IF NOT EXISTS users (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    username TEXT UNIQUE NOT NULL,
-                    password_hash TEXT NOT NULL
-                )''')
-    c.execute('''CREATE TABLE IF NOT EXISTS applications (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    user_id INTEGER NOT NULL,
-                    company TEXT NOT NULL,
-                    role TEXT NOT NULL,
-                    status TEXT NOT NULL,
-                    date_applied TEXT NOT NULL,
-                    email_uid TEXT
-                )''')
-    try:
-        c.execute("ALTER TABLE applications ADD COLUMN user_id INTEGER DEFAULT 1")
-    except sqlite3.OperationalError:
-        pass
-    try:
-        c.execute("ALTER TABLE applications ADD COLUMN email_uid TEXT")
-    except sqlite3.OperationalError:
-        pass
+    if DATABASE_URL:
+        c.execute('''CREATE TABLE IF NOT EXISTS users (
+                        id SERIAL PRIMARY KEY,
+                        username TEXT UNIQUE NOT NULL,
+                        password_hash TEXT NOT NULL
+                    )''')
+        c.execute('''CREATE TABLE IF NOT EXISTS applications (
+                        id SERIAL PRIMARY KEY,
+                        user_id INTEGER NOT NULL,
+                        company TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        date_applied TEXT NOT NULL,
+                        email_uid TEXT
+                    )''')
+    else:
+        c.execute('''CREATE TABLE IF NOT EXISTS users (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        username TEXT UNIQUE NOT NULL,
+                        password_hash TEXT NOT NULL
+                    )''')
+        c.execute('''CREATE TABLE IF NOT EXISTS applications (
+                        id INTEGER PRIMARY KEY AUTOINCREMENT,
+                        user_id INTEGER NOT NULL,
+                        company TEXT NOT NULL,
+                        role TEXT NOT NULL,
+                        status TEXT NOT NULL,
+                        date_applied TEXT NOT NULL,
+                        email_uid TEXT
+                    )''')
     conn.commit()
     conn.close()
 
@@ -111,13 +131,13 @@ def sync_linkedin_emails(current_user_id, current_username):
         email_ids = messages[0].split()
         recent_ids = email_ids[-5:]
 
-        conn = sqlite3.connect('jobs.db')
+        conn = get_db()
         c = conn.cursor()
 
         for e_id in recent_ids:
             uid_str = f"linkedin_{e_id.decode()}"
             
-            c.execute("SELECT id FROM applications WHERE email_uid = ? AND user_id = ?", (uid_str, current_user_id))
+            run_query(c, "SELECT id FROM applications WHERE email_uid = ? AND user_id = ?", (uid_str, current_user_id))
             if c.fetchone():
                 continue
 
@@ -160,7 +180,7 @@ def sync_linkedin_emails(current_user_id, current_username):
                                 role = possible_role
                             break
 
-                    c.execute('''INSERT INTO applications 
+                    run_query(c, '''INSERT INTO applications 
                                  (user_id, company, role, status, date_applied, email_uid) 
                                  VALUES (?, ?, ?, ?, ?, ?)''',
                               (current_user_id, company, role, 'Applied', date_applied, uid_str))
@@ -179,17 +199,23 @@ def signup():
         if len(username) < 3 or len(password) < 4:
             error = "Username must be 3+ chars and password 4+ chars."
         else:
-            conn = sqlite3.connect('jobs.db')
+            conn = get_db()
             c = conn.cursor()
             try:
                 pw_hash = generate_password_hash(password)
-                c.execute("INSERT INTO users (username, password_hash) VALUES (?, ?)", (username, pw_hash))
+                if DATABASE_URL:
+                    c.execute("INSERT INTO users (username, password_hash) VALUES (%s, %s) RETURNING id", (username, pw_hash))
+                    user_id = c.fetchone()[0]
+                else:
+                    c.execute("INSERT INTO users (username, password_hash) VALUES (?, ?)", (username, pw_hash))
+                    user_id = c.lastrowid
                 conn.commit()
-                session['user_id'] = c.lastrowid
+                session['user_id'] = user_id
                 session['username'] = username
                 conn.close()
                 return redirect('/')
-            except sqlite3.IntegrityError:
+            except Exception:
+                conn.rollback()
                 error = "Username already taken! Choose another."
             conn.close()
     return render_template_string(AUTH_HTML, title="Create Account", subtitle="Start tracking your personal job applications", btn_text="Sign Up", mode="signup", error=error)
@@ -200,9 +226,9 @@ def login():
     if request.method == 'POST':
         username = request.form.get('username', '').strip().lower()
         password = request.form.get('password', '')
-        conn = sqlite3.connect('jobs.db')
+        conn = get_db()
         c = conn.cursor()
-        c.execute("SELECT id, password_hash FROM users WHERE username = ?", (username,))
+        run_query(c, "SELECT id, password_hash FROM users WHERE username = ?", (username,))
         user = c.fetchone()
         conn.close()
         if user and check_password_hash(user[1], password):
@@ -226,22 +252,21 @@ def index():
     user_id = session['user_id']
     username = session.get('username', 'User')
 
-    # ईमेल सिंक बॅकग्राउंडमध्ये चालेल जेणेकरून सर्व्हर कधीच Timeout होणार नाही
     threading.Thread(target=sync_linkedin_emails, args=(user_id, username), daemon=True).start()
 
     search_query = request.args.get('search', '').strip()
     status_filter = request.args.get('status_filter', '').strip()
 
-    conn = sqlite3.connect('jobs.db')
+    conn = get_db()
     c = conn.cursor()
 
-    c.execute("SELECT COUNT(*) FROM applications WHERE user_id = ?", (user_id,))
+    run_query(c, "SELECT COUNT(*) FROM applications WHERE user_id = ?", (user_id,))
     total_apps = c.fetchone()[0]
 
-    c.execute("SELECT COUNT(*) FROM applications WHERE user_id = ? AND status = 'Interview'", (user_id,))
+    run_query(c, "SELECT COUNT(*) FROM applications WHERE user_id = ? AND status = 'Interview'", (user_id,))
     interviews = c.fetchone()[0]
 
-    c.execute("SELECT COUNT(*) FROM applications WHERE user_id = ? AND status = 'Offer'", (user_id,))
+    run_query(c, "SELECT COUNT(*) FROM applications WHERE user_id = ? AND status = 'Offer'", (user_id,))
     offers = c.fetchone()[0]
 
     success_rate = round(((interviews + offers) / total_apps * 100), 1) if total_apps > 0 else 0
@@ -258,7 +283,7 @@ def index():
         params.append(status_filter)
 
     query += " ORDER BY id DESC"
-    c.execute(query, params)
+    run_query(c, query, tuple(params))
     raw_jobs = c.fetchall()
     conn.close()
 
@@ -295,9 +320,9 @@ def add_job():
     status = request.form['status']
     date_applied = request.form['date_applied']
     
-    conn = sqlite3.connect('jobs.db')
+    conn = get_db()
     c = conn.cursor()
-    c.execute("INSERT INTO applications (user_id, company, role, status, date_applied) VALUES (?, ?, ?, ?, ?)",
+    run_query(c, "INSERT INTO applications (user_id, company, role, status, date_applied) VALUES (?, ?, ?, ?, ?)",
               (session['user_id'], company, role, status, date_applied))
     conn.commit()
     conn.close()
@@ -308,9 +333,9 @@ def update_status(id):
     if 'user_id' not in session:
         return redirect('/login')
     new_status = request.form['status']
-    conn = sqlite3.connect('jobs.db')
+    conn = get_db()
     c = conn.cursor()
-    c.execute("UPDATE applications SET status = ? WHERE id = ? AND user_id = ?", (new_status, id, session['user_id']))
+    run_query(c, "UPDATE applications SET status = ? WHERE id = ? AND user_id = ?", (new_status, id, session['user_id']))
     conn.commit()
     conn.close()
     return redirect('/')
@@ -319,12 +344,14 @@ def update_status(id):
 def delete_job(id):
     if 'user_id' not in session:
         return redirect('/login')
-    conn = sqlite3.connect('jobs.db')
+    conn = get_db()
     c = conn.cursor()
-    c.execute("DELETE FROM applications WHERE id = ? AND user_id = ?", (id, session['user_id']))
+    run_query(c, "DELETE FROM applications WHERE id = ? AND user_id = ?", (id, session['user_id']))
     conn.commit()
     conn.close()
     return redirect('/')
 
 if __name__ == '__main__':
     app.run(debug=True)
+
+        print("Sync Error:", e)
