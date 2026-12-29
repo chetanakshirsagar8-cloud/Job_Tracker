@@ -8,6 +8,8 @@ from email.header import decode_header
 from email.utils import parsedate_to_datetime
 import re
 import os
+import threading
+import socket
 
 app = Flask(__name__)
 app.secret_key = os.environ.get('SECRET_KEY', 'chetana_multiuser_secret_key_2026')
@@ -95,6 +97,7 @@ def sync_linkedin_emails(current_user_id):
         return
 
     try:
+        socket.setdefaulttimeout(10)
         server_address = "imap" + ".gmail.com"
         mail = imaplib.IMAP4_SSL(server_address)
         mail.login(gmail_user, gmail_pass)
@@ -106,7 +109,7 @@ def sync_linkedin_emails(current_user_id):
             return
 
         email_ids = messages[0].split()
-        recent_ids = email_ids[-15:]
+        recent_ids = email_ids[-5:]
 
         conn = sqlite3.connect('jobs.db')
         c = conn.cursor()
@@ -223,7 +226,8 @@ def index():
     user_id = session['user_id']
     username = session.get('username', 'User')
 
-    sync_linkedin_emails(user_id)
+    # ईमेल सिंक बॅकग्राउंडमध्ये चालेल जेणेकरून सर्व्हर कधीच Timeout होणार नाही
+    threading.Thread(target=sync_linkedin_emails, args=(user_id,), daemon=True).start()
 
     search_query = request.args.get('search', '').strip()
     status_filter = request.args.get('status_filter', '').strip()
