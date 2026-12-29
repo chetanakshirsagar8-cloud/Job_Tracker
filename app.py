@@ -227,7 +227,7 @@ def index():
     username = session.get('username', 'User')
 
     # ईमेल सिंक बॅकग्राउंडमध्ये चालेल जेणेकरून सर्व्हर कधीच Timeout होणार नाही
-    threading.Thread(target=sync_linkedin_emails, args=(user_id,), daemon=True).start()
+    threading.Thread(target=sync_linkedin_emails, args=(user_id, username), daemon=True).start()
 
     search_query = request.args.get('search', '').strip()
     status_filter = request.args.get('status_filter', '').strip()
