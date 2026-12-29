@@ -1,4 +1,5 @@
-from flask import Flask, render_template, request, redirect
+from flask import Flask, render_template, request, redirect, session, render_template_string
+from werkzeug.security import generate_password_hash, check_password_hash
 import sqlite3
 from datetime import datetime
 import imaplib
@@ -9,20 +10,73 @@ import re
 import os
 
 app = Flask(__name__)
+app.secret_key = os.environ.get('SECRET_KEY', 'chetana_multiuser_secret_key_2026')
+
+AUTH_HTML = '''
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{{ title }} - Job Application Tracker</title>
+    <style>
+        body { background-color: #0f172a; font-family: 'Segoe UI', system-ui, sans-serif; display: flex; justify-content: center; align-items: center; height: 100vh; margin: 0; }
+        .auth-box { background: #ffffff; padding: 36px; border-radius: 12px; width: 100%; max-width: 400px; box-shadow: 0 10px 25px rgba(0,0,0,0.3); }
+        h2 { color: #0f172a; margin: 0 0 8px 0; font-size: 22px; text-align: center; }
+        p.sub { color: #64748b; font-size: 13.5px; margin: 0 0 24px 0; text-align: center; }
+        input { width: 100%; padding: 12px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; margin-bottom: 14px; box-sizing: border-box; }
+        button { width: 100%; padding: 12px; background: #2563eb; color: #ffffff; border: none; border-radius: 8px; font-size: 14px; font-weight: 600; cursor: pointer; }
+        button:hover { background: #1d4ed8; }
+        .error { background: #fef2f2; color: #b91c1c; padding: 10px; border-radius: 6px; font-size: 13px; margin-bottom: 14px; text-align: center; }
+        .switch { text-align: center; margin-top: 18px; font-size: 13.5px; color: #475569; }
+        .switch a { color: #2563eb; text-decoration: none; font-weight: 600; }
+    </style>
+</head>
+<body>
+    <div class="auth-box">
+        <h2>{{ title }}</h2>
+        <p class="sub">{{ subtitle }}</p>
+        {% if error %}<div class="error">{{ error }}</div>{% endif %}
+        <form method="POST">
+            <input type="text" name="username" placeholder="Username (e.g. chetana)" required autofocus>
+            <input type="password" name="password" placeholder="Password" required>
+            <button type="submit">{{ btn_text }}</button>
+        </form>
+        <div class="switch">
+            {% if mode == 'login' %}
+                Don't have an account? <a href="/signup">Create Account</a>
+            {% else %}
+                Already have an account? <a href="/login">Login here</a>
+            {% endif %}
+        </div>
+    </div>
+</body>
+</html>
+'''
 
 def init_db():
     conn = sqlite3.connect('jobs.db')
     c = conn.cursor()
+    c.execute('''CREATE TABLE IF NOT EXISTS users (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    username TEXT UNIQUE NOT NULL,
+                    password_hash TEXT NOT NULL
+                )''')
     c.execute('''CREATE TABLE IF NOT EXISTS applications (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    user_id INTEGER NOT NULL,
                     company TEXT NOT NULL,
                     role TEXT NOT NULL,
                     status TEXT NOT NULL,
                     date_applied TEXT NOT NULL,
-                    email_uid TEXT UNIQUE
+                    email_uid TEXT
                 )''')
     try:
-        c.execute("ALTER TABLE applications ADD COLUMN email_uid TEXT UNIQUE")
+        c.execute("ALTER TABLE applications ADD COLUMN user_id INTEGER DEFAULT 1")
+    except sqlite3.OperationalError:
+        pass
+    try:
+        c.execute("ALTER TABLE applications ADD COLUMN email_uid TEXT")
     except sqlite3.OperationalError:
         pass
     conn.commit()
@@ -30,7 +84,10 @@ def init_db():
 
 init_db()
 
-def sync_linkedin_emails():
+def sync_linkedin_emails(current_user_id):
+    if current_user_id != 1:
+        return
+
     gmail_user = os.environ.get('GMAIL_USER')
     gmail_pass = os.environ.get('GMAIL_APP_PASS')
     
@@ -57,7 +114,7 @@ def sync_linkedin_emails():
         for e_id in recent_ids:
             uid_str = f"linkedin_{e_id.decode()}"
             
-            c.execute("SELECT id FROM applications WHERE email_uid = ?", (uid_str,))
+            c.execute("SELECT id FROM applications WHERE email_uid = ? AND user_id = ?", (uid_str, current_user_id))
             if c.fetchone():
                 continue
 
@@ -100,20 +157,73 @@ def sync_linkedin_emails():
                                 role = possible_role
                             break
 
-                    c.execute('''INSERT OR IGNORE INTO applications 
-                                 (company, role, status, date_applied, email_uid) 
-                                 VALUES (?, ?, ?, ?, ?)''',
-                              (company, role, 'Applied', date_applied, uid_str))
+                    c.execute('''INSERT INTO applications 
+                                 (user_id, company, role, status, date_applied, email_uid) 
+                                 VALUES (?, ?, ?, ?, ?, ?)''',
+                              (current_user_id, company, role, 'Applied', date_applied, uid_str))
 
         conn.commit()
         conn.close()
         mail.logout()
     except Exception as e:
         print("Sync Error:", e)
+@app.route('/signup', methods=['GET', 'POST'])
+def signup():
+    error = None
+    if request.method == 'POST':
+        username = request.form.get('username', '').strip().lower()
+        password = request.form.get('password', '')
+        if len(username) < 3 or len(password) < 4:
+            error = "Username must be 3+ chars and password 4+ chars."
+        else:
+            conn = sqlite3.connect('jobs.db')
+            c = conn.cursor()
+            try:
+                pw_hash = generate_password_hash(password)
+                c.execute("INSERT INTO users (username, password_hash) VALUES (?, ?)", (username, pw_hash))
+                conn.commit()
+                session['user_id'] = c.lastrowid
+                session['username'] = username
+                conn.close()
+                return redirect('/')
+            except sqlite3.IntegrityError:
+                error = "Username already taken! Choose another."
+            conn.close()
+    return render_template_string(AUTH_HTML, title="Create Account", subtitle="Start tracking your personal job applications", btn_text="Sign Up", mode="signup", error=error)
+
+@app.route('/login', methods=['GET', 'POST'])
+def login():
+    error = None
+    if request.method == 'POST':
+        username = request.form.get('username', '').strip().lower()
+        password = request.form.get('password', '')
+        conn = sqlite3.connect('jobs.db')
+        c = conn.cursor()
+        c.execute("SELECT id, password_hash FROM users WHERE username = ?", (username,))
+        user = c.fetchone()
+        conn.close()
+        if user and check_password_hash(user[1], password):
+            session['user_id'] = user[0]
+            session['username'] = username
+            return redirect('/')
+        else:
+            error = "Invalid username or password!"
+    return render_template_string(AUTH_HTML, title="Welcome Back", subtitle="Login to view your private job dashboard", btn_text="Login", mode="login", error=error)
+
+@app.route('/logout')
+def logout():
+    session.clear()
+    return redirect('/login')
 
 @app.route('/')
 def index():
-    sync_linkedin_emails()
+    if 'user_id' not in session:
+        return redirect('/login')
+
+    user_id = session['user_id']
+    username = session.get('username', 'User')
+
+    sync_linkedin_emails(user_id)
 
     search_query = request.args.get('search', '').strip()
     status_filter = request.args.get('status_filter', '').strip()
@@ -121,19 +231,19 @@ def index():
     conn = sqlite3.connect('jobs.db')
     c = conn.cursor()
 
-    c.execute("SELECT COUNT(*) FROM applications")
+    c.execute("SELECT COUNT(*) FROM applications WHERE user_id = ?", (user_id,))
     total_apps = c.fetchone()[0]
 
-    c.execute("SELECT COUNT(*) FROM applications WHERE status = 'Interview'")
+    c.execute("SELECT COUNT(*) FROM applications WHERE user_id = ? AND status = 'Interview'", (user_id,))
     interviews = c.fetchone()[0]
 
-    c.execute("SELECT COUNT(*) FROM applications WHERE status = 'Offer'")
+    c.execute("SELECT COUNT(*) FROM applications WHERE user_id = ? AND status = 'Offer'", (user_id,))
     offers = c.fetchone()[0]
 
     success_rate = round(((interviews + offers) / total_apps * 100), 1) if total_apps > 0 else 0
 
-    query = "SELECT id, company, role, status, date_applied FROM applications WHERE 1=1"
-    params = []
+    query = "SELECT id, company, role, status, date_applied FROM applications WHERE user_id = ?"
+    params = [user_id]
 
     if search_query:
         query += " AND (company LIKE ? OR role LIKE ?)"
@@ -170,10 +280,12 @@ def index():
         'rate': success_rate
     }
 
-    return render_template('index.html', jobs=jobs, stats=stats, search_query=search_query, status_filter=status_filter)
+    return render_template('index.html', jobs=jobs, stats=stats, search_query=search_query, status_filter=status_filter, username=username)
 
 @app.route('/add', methods=['POST'])
 def add_job():
+    if 'user_id' not in session:
+        return redirect('/login')
     company = request.form['company']
     role = request.form['role']
     status = request.form['status']
@@ -181,27 +293,31 @@ def add_job():
     
     conn = sqlite3.connect('jobs.db')
     c = conn.cursor()
-    c.execute("INSERT INTO applications (company, role, status, date_applied) VALUES (?, ?, ?, ?)",
-              (company, role, status, date_applied))
+    c.execute("INSERT INTO applications (user_id, company, role, status, date_applied) VALUES (?, ?, ?, ?, ?)",
+              (session['user_id'], company, role, status, date_applied))
     conn.commit()
     conn.close()
     return redirect('/')
 
 @app.route('/update/<int:id>', methods=['POST'])
 def update_status(id):
+    if 'user_id' not in session:
+        return redirect('/login')
     new_status = request.form['status']
     conn = sqlite3.connect('jobs.db')
     c = conn.cursor()
-    c.execute("UPDATE applications SET status = ? WHERE id = ?", (new_status, id))
+    c.execute("UPDATE applications SET status = ? WHERE id = ? AND user_id = ?", (new_status, id, session['user_id']))
     conn.commit()
     conn.close()
     return redirect('/')
 
 @app.route('/delete/<int:id>')
 def delete_job(id):
+    if 'user_id' not in session:
+        return redirect('/login')
     conn = sqlite3.connect('jobs.db')
     c = conn.cursor()
-    c.execute("DELETE FROM applications WHERE id = ?", (id,))
+    c.execute("DELETE FROM applications WHERE id = ? AND user_id = ?", (id, session['user_id']))
     conn.commit()
     conn.close()
     return redirect('/')
