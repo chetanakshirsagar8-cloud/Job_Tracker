@@ -87,7 +87,7 @@ def init_db():
 init_db()
 
 def sync_linkedin_emails(current_user_id):
-    if current_user_id != 1:
+    if current_user_id != 'chetana':
         return
 
     gmail_user = os.environ.get('GMAIL_USER')
